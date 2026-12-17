@@ -676,8 +676,9 @@ def create_app(
                 await websocket.close(code=1000)
                 return
 
-            await runtime.terminal_resize(cols, rows)
-            snapshot, terminal_queue = await runtime.attach_terminal()
+            snapshot, terminal_queue, cols, rows = await runtime.attach_terminal(
+                cols, rows
+            )
             await websocket.send_json(
                 {
                     "type": "ready",
@@ -728,7 +729,9 @@ def create_app(
                             new_rows = max(
                                 8, min(100, int(message.get("rows", rows)))
                             )
-                            await runtime.terminal_resize(new_cols, new_rows)
+                            await runtime.resize_terminal(
+                                terminal_queue, new_cols, new_rows
+                            )
                         except (TypeError, ValueError):
                             pass
                     elif kind == "ping":
@@ -765,7 +768,8 @@ def create_app(
                 await websocket.close(code=1011)
         finally:
             if terminal_queue is not None and runtime:
-                runtime.detach_terminal(terminal_queue)
+                with contextlib.suppress(Exception):
+                    await runtime.detach_terminal(terminal_queue)
 
     static_dir = settings.static_dir.resolve()
     assets_dir = static_dir / "assets"

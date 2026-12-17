@@ -53,6 +53,22 @@ def receive_until(
     raise AssertionError(f"condition not met; frames={frames}")
 
 
+def receive_terminal_bytes(
+    websocket: Any, needle: bytes, limit: int = 50
+) -> bytes:
+    received = b""
+    for _ in range(limit):
+        frame = websocket.receive()
+        if frame["type"] == "websocket.close":
+            raise AssertionError("terminal closed before expected output arrived")
+        payload = frame.get("bytes")
+        if payload:
+            received += payload
+        if needle in received:
+            return received
+    raise AssertionError(f"{needle!r} not received; got {received!r}")
+
+
 def test_auth_is_required_and_login_is_rate_limited(tmp_path) -> None:
     settings = make_settings(tmp_path)
     username, password = seed_owner(settings)
@@ -282,6 +298,79 @@ def test_terminal_mode_streams_raw_pty_bytes_and_resizes(app_client) -> None:
     )
     assert closed.status_code == 200
     assert not terminals[0].is_alive()
+
+
+def test_multiple_devices_share_terminal_and_coordinate_size(app_client) -> None:
+    client, (username, password), terminals = app_client
+    login(client, username, password)
+    created = client.post(
+        "/api/conversations",
+        json={"mode": "terminal", "title": "Shared terminal"},
+        headers=CSRF,
+    )
+    assert created.status_code == 201, created.text
+    conversation_id = created.json()["conversation"]["id"]
+
+    with client.websocket_connect(
+        f"/ws/terminal/{conversation_id}?cols=100&rows=30", headers=ORIGIN
+    ) as desktop:
+        assert desktop.receive_json() == {
+            "type": "ready",
+            "status": "running",
+            "cols": 100,
+            "rows": 30,
+        }
+        desktop.send_json({"type": "input", "data": "desktop-first\r"})
+        receive_terminal_bytes(desktop, b"RESULT:desktop-first")
+
+        with client.websocket_connect(
+            f"/ws/terminal/{conversation_id}?cols=42&rows=16", headers=ORIGIN
+        ) as phone:
+            # A late client receives everything already drawn, followed by
+            # live output from both devices.
+            assert phone.receive_json() == {
+                "type": "ready",
+                "status": "running",
+                "cols": 42,
+                "rows": 16,
+            }
+            snapshot = phone.receive()
+            assert snapshot["type"] == "websocket.send"
+            assert b"RESULT:desktop-first" in snapshot.get("bytes", b"")
+            assert phone.receive_json() == {"type": "replay_complete"}
+            assert desktop.receive_json() == {
+                "type": "geometry",
+                "cols": 42,
+                "rows": 16,
+            }
+            assert (42, 16) in terminals[0].resizes
+
+            phone.send_json({"type": "input", "data": "from-phone\r"})
+            receive_terminal_bytes(phone, b"RESULT:from-phone")
+            receive_terminal_bytes(desktop, b"RESULT:from-phone")
+
+            desktop.send_json({"type": "input", "data": "from-desktop\r"})
+            receive_terminal_bytes(desktop, b"RESULT:from-desktop")
+            receive_terminal_bytes(phone, b"RESULT:from-desktop")
+
+            phone.send_json({"type": "resize", "cols": 38, "rows": 14})
+            expected_small = {"type": "geometry", "cols": 38, "rows": 14}
+            assert phone.receive_json() == expected_small
+            assert desktop.receive_json() == expected_small
+            assert terminals[0].resizes[-1] == (38, 14)
+
+        # Once the smaller device leaves, the remaining device automatically
+        # gets its own larger geometry back.
+        assert desktop.receive_json() == {
+            "type": "geometry",
+            "cols": 100,
+            "rows": 30,
+        }
+        assert terminals[0].resizes[-1] == (100, 30)
+
+    assert client.post(
+        f"/api/conversations/{conversation_id}/close", headers=CSRF
+    ).status_code == 200
 
 
 def test_stopped_terminal_can_restart_with_fresh_process_in_same_workspace(

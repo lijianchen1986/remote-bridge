@@ -47,6 +47,10 @@ let deleteRepeatTimer: number | undefined;
 let socketHeartbeatTimer: number | undefined;
 let lastSocketActivity = 0;
 let terminalHiddenAt = 0;
+let preferredCols = 80;
+let preferredRows = 24;
+let lastSentCols = 0;
+let lastSentRows = 0;
 let speechClient: DoubaoSpeechClient | null = null;
 let voiceGesture: { pointerId: number; startX: number } | null = null;
 let voiceDurationTimer: number | undefined;
@@ -472,22 +476,52 @@ function onHostPointerDown() {
   }
 }
 
-function resizeTerminal() {
-  if (!terminal || !fitAddon || !host.value) return;
-  if (host.value.clientWidth < 40 || host.value.clientHeight < 40) return;
-  try {
-    fitAddon.fit();
-  } catch {
+function requestTerminalSize() {
+  if (
+    terminal &&
+    fitAddon &&
+    host.value &&
+    host.value.clientWidth >= 40 &&
+    host.value.clientHeight >= 40
+  ) {
+    // Ask FitAddon for this device's capacity without resizing the shared
+    // terminal. The server chooses a geometry every device can show.
+    const proposed = fitAddon.proposeDimensions();
+    if (
+      proposed &&
+      Number.isFinite(proposed.cols) &&
+      Number.isFinite(proposed.rows)
+    ) {
+      preferredCols = Math.max(20, Math.min(240, Math.floor(proposed.cols)));
+      preferredRows = Math.max(8, Math.min(100, Math.floor(proposed.rows)));
+    }
+  }
+  if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  if (
+    preferredCols === lastSentCols &&
+    preferredRows === lastSentRows
+  ) {
     return;
   }
-  if (socket?.readyState === WebSocket.OPEN) {
-    socket.send(
-      JSON.stringify({
-        type: "resize",
-        cols: terminal.cols,
-        rows: terminal.rows,
-      }),
-    );
+  lastSentCols = preferredCols;
+  lastSentRows = preferredRows;
+  socket.send(
+    JSON.stringify({
+      type: "resize",
+      cols: preferredCols,
+      rows: preferredRows,
+    }),
+  );
+}
+
+function applyServerGeometry(frame: Record<string, unknown>) {
+  if (!terminal) return;
+  const cols = Number(frame.cols);
+  const rows = Number(frame.rows);
+  if (!Number.isInteger(cols) || !Number.isInteger(rows)) return;
+  if (cols < 20 || cols > 240 || rows < 8 || rows > 100) return;
+  if (terminal.cols !== cols || terminal.rows !== rows) {
+    terminal.resize(cols, rows);
   }
 }
 
@@ -495,7 +529,7 @@ function scheduleFit() {
   if (fitTimer) window.clearTimeout(fitTimer);
   // Keyboard animations fire many visual viewport resize events. Wait for the
   // final visible height before changing the PTY rows so TUIs redraw once.
-  fitTimer = window.setTimeout(resizeTerminal, 140);
+  fitTimer = window.setTimeout(requestTerminalSize, 140);
 }
 
 function connect() {
@@ -506,18 +540,25 @@ function connect() {
   closeSocket();
   const currentGeneration = generation;
   setConnection("connecting");
-  resizeTerminal();
+  lastSentCols = 0;
+  lastSentRows = 0;
+  requestTerminalSize();
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   const url =
     `${protocol}//${window.location.host}/ws/terminal/${encodeURIComponent(
       props.conversationId,
-    )}?cols=${terminal.cols}&rows=${terminal.rows}`;
+    )}?cols=${preferredCols}&rows=${preferredRows}`;
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   socket = ws;
   ws.onopen = () => {
     lastSocketActivity = Date.now();
-    if (currentGeneration === generation) setConnection("connecting");
+    if (currentGeneration === generation) {
+      lastSentCols = 0;
+      lastSentRows = 0;
+      setConnection("connecting");
+      requestTerminalSize();
+    }
   };
   ws.onmessage = (event) => {
     if (currentGeneration !== generation || !terminal) return;
@@ -535,11 +576,11 @@ function connect() {
         // Snapshot bytes follow this frame. Suppress every xterm-generated
         // reply while the historical stream is parsed; otherwise a refresh
         // answers embedded terminal queries and injects garbage into PTY.
-        terminal.reset();
         terminal.options.disableStdin = true;
+        terminal.reset();
+        applyServerGeometry(frame);
         retry = 0;
         setConnection(frame.status === "running" ? "connecting" : "closed");
-        if (frame.status === "running") resizeTerminal();
         if (replayTimer) window.clearTimeout(replayTimer);
         // Backwards compatibility for a backend opened before the explicit
         // replay_complete control frame was introduced.
@@ -555,6 +596,8 @@ function connect() {
         );
       } else if (frame.type === "closed") {
         setConnection("closed");
+      } else if (frame.type === "geometry") {
+        applyServerGeometry(frame);
       } else if (frame.type === "resync") {
         connect();
       }
@@ -765,7 +808,7 @@ onMounted(() => {
   window.addEventListener("remote-console-resume", onRemoteConsoleResume);
   document.addEventListener("focusin", onDocumentFocusIn);
   requestAnimationFrame(() => {
-    resizeTerminal();
+    requestTerminalSize();
     connect();
   });
 });

@@ -60,6 +60,11 @@ class ConversationSession:
         self._loop = asyncio.get_running_loop()
         self._subscribers: set[Subscriber] = set()
         self._terminal_subscribers: set[asyncio.Queue[bytes | dict[str, Any]]] = set()
+        self._terminal_geometry_lock = asyncio.Lock()
+        self._terminal_clients: dict[
+            asyncio.Queue[bytes | dict[str, Any]], tuple[int, int]
+        ] = {}
+        self._terminal_size: tuple[int, int] | None = None
         self._raw_chunks: deque[str] = deque()
         self._raw_size = 0
         self._recent: OrderedDict[str, int] = OrderedDict()
@@ -139,7 +144,7 @@ class ConversationSession:
                 elif operation == "terminal_input":
                     self._handle_terminal_input(command[1], command[2])
                 elif operation == "terminal_resize":
-                    self._handle_terminal_resize(
+                    await self._handle_terminal_resize(
                         command[1], command[2], command[3]
                     )
                 elif operation == "close":
@@ -242,19 +247,70 @@ class ConversationSession:
                             subscriber.get_nowait()
                 subscriber.put_nowait(frame)
 
-    async def attach_terminal(
-        self,
-    ) -> tuple[bytes, asyncio.Queue[bytes | dict[str, Any]]]:
-        async with self._event_lock:
-            snapshot = "".join(self._raw_chunks).encode("utf-8")
-            queue: asyncio.Queue[bytes | dict[str, Any]] = asyncio.Queue(maxsize=1024)
-            self._terminal_subscribers.add(queue)
-            return snapshot, queue
+    @staticmethod
+    def _shared_terminal_size(
+        clients: dict[asyncio.Queue[bytes | dict[str, Any]], tuple[int, int]],
+    ) -> tuple[int, int] | None:
+        """Return a terminal geometry that fits every connected device."""
+        if not clients:
+            return None
+        return (
+            min(cols for cols, _ in clients.values()),
+            min(rows for _, rows in clients.values()),
+        )
 
-    def detach_terminal(
+    async def _resize_shared_terminal(
+        self, cols: int, rows: int, *, force: bool = False
+    ) -> None:
+        if not force and self._terminal_size == (cols, rows):
+            return
+        await self.terminal_resize(cols, rows)
+        self._terminal_size = (cols, rows)
+
+    async def attach_terminal(
+        self, cols: int, rows: int
+    ) -> tuple[bytes, asyncio.Queue[bytes | dict[str, Any]], int, int]:
+        queue: asyncio.Queue[bytes | dict[str, Any]] = asyncio.Queue(maxsize=1024)
+        async with self._terminal_geometry_lock:
+            self._terminal_clients[queue] = (cols, rows)
+            try:
+                effective = self._shared_terminal_size(self._terminal_clients)
+                assert effective is not None
+                await self._resize_shared_terminal(
+                    *effective, force=self._terminal_size is None
+                )
+                # Subscribe and capture the snapshot atomically after the
+                # resize. Earlier output is in the snapshot; later output
+                # reaches the live queue exactly once.
+                async with self._event_lock:
+                    snapshot = "".join(self._raw_chunks).encode("utf-8")
+                    self._terminal_subscribers.add(queue)
+            except BaseException:
+                self._terminal_clients.pop(queue, None)
+                raise
+        return snapshot, queue, effective[0], effective[1]
+
+    async def resize_terminal(
+        self, queue: asyncio.Queue[bytes | dict[str, Any]], cols: int, rows: int
+    ) -> None:
+        async with self._terminal_geometry_lock:
+            if queue not in self._terminal_clients:
+                return
+            self._terminal_clients[queue] = (cols, rows)
+            effective = self._shared_terminal_size(self._terminal_clients)
+            assert effective is not None
+            await self._resize_shared_terminal(*effective)
+
+    async def detach_terminal(
         self, queue: asyncio.Queue[bytes | dict[str, Any]]
     ) -> None:
-        self._terminal_subscribers.discard(queue)
+        async with self._terminal_geometry_lock:
+            self._terminal_clients.pop(queue, None)
+            async with self._event_lock:
+                self._terminal_subscribers.discard(queue)
+            effective = self._shared_terminal_size(self._terminal_clients)
+            if effective is not None:
+                await self._resize_shared_terminal(*effective)
 
     async def _handle_input(
         self, client_message_id: str, text: str, future: asyncio.Future[int]
@@ -328,7 +384,7 @@ class ConversationSession:
                     )
                 )
 
-    def _handle_terminal_resize(
+    async def _handle_terminal_resize(
         self, cols: int, rows: int, future: asyncio.Future[None]
     ) -> None:
         if self._closed:
@@ -337,6 +393,11 @@ class ConversationSession:
             return
         try:
             self.terminal.resize(cols, rows)
+            # The actor cannot publish ConPTY's resize output until this
+            # handler yields, so clients still receive the grid change first.
+            await self._publish_terminal_control(
+                {"type": "geometry", "cols": cols, "rows": rows}
+            )
             if not future.done():
                 future.set_result(None)
         except Exception as exc:
