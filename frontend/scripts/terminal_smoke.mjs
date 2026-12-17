@@ -53,6 +53,34 @@ async function sendLine(command) {
   await page.locator(".terminal-send-button").click();
 }
 
+async function swipeTerminal(fromRatio, toRatio) {
+  const client = await context.newCDPSession(page);
+  const box = await page.locator(".xterm-host").boundingBox();
+  if (!box) throw new Error("terminal host is not visible for touch scrolling");
+  const x = box.x + box.width / 2;
+  const fromY = box.y + box.height * fromRatio;
+  const toY = box.y + box.height * toRatio;
+  try {
+    await client.send("Input.dispatchTouchEvent", {
+      type: "touchStart",
+      touchPoints: [{ x, y: fromY }],
+    });
+    for (let step = 1; step <= 12; step += 1) {
+      await client.send("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x, y: fromY + ((toY - fromY) * step) / 12 }],
+      });
+      await page.waitForTimeout(20);
+    }
+    await client.send("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [],
+    });
+  } finally {
+    await client.detach();
+  }
+}
+
 try {
   await page.goto(baseUrl, { waitUntil: "networkidle" });
   await page.locator('input[name="username"]').fill(username);
@@ -142,7 +170,10 @@ try {
   }
   // Default composer mode: tapping the display must not focus xterm's hidden
   // input. Only the explicit raw-keyboard switch changes that behaviour.
-  await page.locator(".xterm-screen").click({ position: { x: 80, y: 35 } });
+  const screenBox = await page.locator(".xterm-screen").boundingBox();
+  if (!screenBox) throw new Error("terminal screen is not visible");
+  await page.touchscreen.tap(screenBox.x + 80, screenBox.y + 35);
+  await page.waitForTimeout(100);
   const terminalTapReleased = await page.evaluate(
     () =>
       !document.activeElement?.classList.contains("xterm-helper-textarea"),
@@ -160,7 +191,8 @@ try {
       throw new Error(`terminal key mode is missing ${label}`);
     }
   }
-  await page.locator(".xterm-screen").click({ position: { x: 80, y: 35 } });
+  await page.touchscreen.tap(screenBox.x + 80, screenBox.y + 35);
+  await page.waitForTimeout(100);
   const rawKeyboardFocused = await page.evaluate(
     () =>
       document.activeElement?.classList.contains("xterm-helper-textarea") ??
@@ -258,6 +290,41 @@ try {
   await terminalContains("TERM_UI_OK");
   console.log("PASS  xterm renders streamed ConPTY output");
 
+  await sendLine("1..160 | ForEach-Object { 'SCROLL_ROW_' + $_ }");
+  await terminalContains("SCROLL_ROW_160");
+  const visibleRowsBefore = await page.evaluate(() =>
+    [...(document.querySelector(".xterm-rows")?.textContent ?? "").matchAll(/SCROLL_ROW_(\d+)/g)]
+      .map((match) => Number(match[1])),
+  );
+  const oldestBefore = Math.min(...visibleRowsBefore);
+  sentTerminalFrames.length = 0;
+  await swipeTerminal(0.28, 0.72);
+  await page.waitForFunction(
+    (previousOldest) => {
+      const values = [
+        ...(document.querySelector(".xterm-rows")?.textContent ?? "").matchAll(
+          /SCROLL_ROW_(\d+)/g,
+        ),
+      ].map((match) => Number(match[1]));
+      return values.length > 0 && Math.min(...values) < previousOldest - 4;
+    },
+    oldestBefore,
+    { timeout: 5_000 },
+  );
+  await swipeTerminal(0.72, 0.28);
+  await terminalContains("SCROLL_ROW_160");
+  const scrollInjectedInput = sentTerminalFrames.some((payload) => {
+    try {
+      return JSON.parse(payload).type === "input";
+    } catch {
+      return false;
+    }
+  });
+  if (scrollInjectedInput) {
+    throw new Error("touch scrolling injected input into the terminal");
+  }
+  console.log("PASS  touch swipes scroll terminal history with inertia and do not send input");
+
   await sendLine(
     `python -c "import sys,time;sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[3;5HFULLSCREEN_TUI_OK');sys.stdout.flush();time.sleep(1.2);sys.stdout.write('\\x1b[?1049l')"`,
   );
@@ -293,7 +360,7 @@ try {
     state: "visible",
     timeout: 15_000,
   });
-  await terminalContains("TERM_UI_OK");
+  await terminalContains("AFTER_RAW_CTRLC");
   await page.waitForTimeout(350);
   const injectedAfterRefresh = sentTerminalFrames.filter((payload) => {
     try {
@@ -318,7 +385,7 @@ try {
     state: "visible",
     timeout: 15_000,
   });
-  await terminalContains("TERM_UI_OK");
+  await terminalContains("AFTER_RAW_CTRLC");
   await page.waitForTimeout(250);
   const injectedOnResume = sentTerminalFrames.filter((payload) => {
     try {

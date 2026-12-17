@@ -2137,6 +2137,8 @@ svg {
   flex: 1;
   padding: 12px 7px 7px 12px;
   overflow: hidden;
+  overscroll-behavior: contain;
+  touch-action: none;
 }
 
 .xterm-host .xterm {
