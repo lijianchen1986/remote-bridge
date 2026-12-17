@@ -514,6 +514,12 @@ async function resyncActive(generation: number) {
 }
 
 async function openConversation(conversationId: string, forceScroll = false) {
+  if (activeId.value === conversationId && isTerminal.value) {
+    // Re-selecting the already open terminal must not overwrite the connection
+    // state set by its live WebSocket. Just close the mobile drawer.
+    drawerOpen.value = false;
+    return;
+  }
   resetSocket();
   activeId.value = conversationId;
   localStorage.setItem("rc_active_conversation", conversationId);

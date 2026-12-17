@@ -1,6 +1,6 @@
 /* Remote Console PWA shell. Never cache API responses, WSS data, commands or
  * terminal output. The installed app still needs the host to be online. */
-const SHELL_CACHE = "remote-console-shell-v31";
+const SHELL_CACHE = "remote-console-shell-v32";
 const SHELL_URLS = [
   "/",
   "/manifest.webmanifest",

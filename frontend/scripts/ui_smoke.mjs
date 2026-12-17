@@ -114,6 +114,19 @@ try {
   console.log("PASS  Windows directory picker selects cwd; new session opens as interactive terminal");
   await page.screenshot({ path: resolve(artifacts, "02-console-mobile.png") });
 
+  // Re-selecting the active terminal must keep the existing live connection.
+  await page.locator(".menu-button").click();
+  await page
+    .locator(".sidebar.open .conversation-main", { hasText: conversationTitle })
+    .click();
+  await page.locator(".sidebar.open").waitFor({ state: "hidden" });
+  await page.waitForTimeout(300);
+  await page.locator(".connection-pill.connected").waitFor({
+    state: "visible",
+    timeout: 5_000,
+  });
+  console.log("PASS  clicking the active terminal again keeps it connected");
+
   await page.locator(".terminal-web-input").fill("Write-Output 'KEEP_STOPPED_SCREEN'");
   await page.locator(".terminal-send-button").click();
   await page.waitForFunction(
