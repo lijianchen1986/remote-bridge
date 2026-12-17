@@ -373,6 +373,36 @@ def test_multiple_devices_share_terminal_and_coordinate_size(app_client) -> None
     ).status_code == 200
 
 
+def test_terminal_reconnect_ignores_tiny_viewport_shift(app_client) -> None:
+    client, (username, password), terminals = app_client
+    login(client, username, password)
+    conversation_id = client.post(
+        "/api/conversations",
+        json={"mode": "terminal", "title": "Stable reconnect"},
+        headers=CSRF,
+    ).json()["conversation"]["id"]
+
+    with client.websocket_connect(
+        f"/ws/terminal/{conversation_id}?cols=100&rows=30", headers=ORIGIN
+    ) as websocket:
+        assert websocket.receive_json()["rows"] == 30
+    resize_count = len(terminals[0].resizes)
+
+    # A mobile refresh can briefly measure a viewport two rows shorter before
+    # browser chrome settles. Keep the live PTY untouched in that case.
+    with client.websocket_connect(
+        f"/ws/terminal/{conversation_id}?cols=100&rows=28", headers=ORIGIN
+    ) as websocket:
+        ready = websocket.receive_json()
+        assert ready["cols"] == 100
+        assert ready["rows"] == 30
+        assert len(terminals[0].resizes) == resize_count
+
+    assert client.post(
+        f"/api/conversations/{conversation_id}/close", headers=CSRF
+    ).status_code == 200
+
+
 def test_stopped_terminal_can_restart_with_fresh_process_in_same_workspace(
     app_client,
 ) -> None:

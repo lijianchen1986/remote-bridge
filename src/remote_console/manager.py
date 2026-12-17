@@ -250,14 +250,25 @@ class ConversationSession:
     @staticmethod
     def _shared_terminal_size(
         clients: dict[asyncio.Queue[bytes | dict[str, Any]], tuple[int, int]],
+        current: tuple[int, int] | None = None,
     ) -> tuple[int, int] | None:
         """Return a terminal geometry that fits every connected device."""
         if not clients:
             return None
-        return (
+        requested = (
             min(cols for cols, _ in clients.values()),
             min(rows for _, rows in clients.values()),
         )
+        # Mobile browser chrome, fonts and visual viewport can shift by a few
+        # rows while a page reloads. Resizing ConPTY for that tiny difference
+        # makes TUIs redraw and can inject cursor replies into old shells.
+        if (
+            current is not None
+            and abs(requested[0] - current[0]) <= 2
+            and abs(requested[1] - current[1]) <= 2
+        ):
+            return current
+        return requested
 
     async def _resize_shared_terminal(
         self, cols: int, rows: int, *, force: bool = False
@@ -274,8 +285,14 @@ class ConversationSession:
         async with self._terminal_geometry_lock:
             self._terminal_clients[queue] = (cols, rows)
             try:
-                effective = self._shared_terminal_size(self._terminal_clients)
+                effective = self._shared_terminal_size(
+                    self._terminal_clients, self._terminal_size
+                )
                 assert effective is not None
+                # A viewport jitter accepted by hysteresis must not be kept as
+                # the client's raw size, otherwise it can leak into a later
+                # multi-device minimum calculation.
+                self._terminal_clients[queue] = effective
                 await self._resize_shared_terminal(
                     *effective, force=self._terminal_size is None
                 )
@@ -297,8 +314,11 @@ class ConversationSession:
             if queue not in self._terminal_clients:
                 return
             self._terminal_clients[queue] = (cols, rows)
-            effective = self._shared_terminal_size(self._terminal_clients)
+            effective = self._shared_terminal_size(
+                self._terminal_clients, self._terminal_size
+            )
             assert effective is not None
+            self._terminal_clients[queue] = effective
             await self._resize_shared_terminal(*effective)
 
     async def detach_terminal(
@@ -308,7 +328,9 @@ class ConversationSession:
             self._terminal_clients.pop(queue, None)
             async with self._event_lock:
                 self._terminal_subscribers.discard(queue)
-            effective = self._shared_terminal_size(self._terminal_clients)
+            effective = self._shared_terminal_size(
+                self._terminal_clients, self._terminal_size
+            )
             if effective is not None:
                 await self._resize_shared_terminal(*effective)
 

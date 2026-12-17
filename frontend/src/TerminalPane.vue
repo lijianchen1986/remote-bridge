@@ -16,6 +16,8 @@ const emit = defineEmits<{
 }>();
 
 const host = ref<HTMLElement | null>(null);
+const scrollProxy = ref<HTMLDivElement | null>(null);
+const scrollSpacer = ref<HTMLDivElement | null>(null);
 const composerInput = ref<HTMLTextAreaElement | null>(null);
 const draft = ref("");
 const rawKeyboardMode = ref(false);
@@ -35,17 +37,12 @@ let socket: WebSocket | null = null;
 let observer: ResizeObserver | null = null;
 let retryTimer: number | undefined;
 let fitTimer: number | undefined;
+let initialConnectTimer: number | undefined;
 let retry = 0;
 let generation = 0;
 let destroyed = false;
-let touchStart: { x: number; y: number } | null = null;
-let touchDragged = false;
-let touchAxis: "vertical" | "horizontal" | null = null;
-let touchLastY = 0;
-let touchLastAt = 0;
-let touchVelocity = 0;
-let touchScrollRemainder = 0;
-let touchMomentumFrame: number | undefined;
+let replaying = true;
+let proxyScrolling = false;
 let replayTimer: number | undefined;
 let deleteDelayTimer: number | undefined;
 let deleteRepeatTimer: number | undefined;
@@ -95,7 +92,6 @@ function setConnection(state: ConnectionState) {
 
 function closeSocket() {
   generation += 1;
-  stopTouchMomentum();
   if (socketHeartbeatTimer) window.clearInterval(socketHeartbeatTimer);
   socketHeartbeatTimer = undefined;
   if (replayTimer) window.clearTimeout(replayTimer);
@@ -153,12 +149,16 @@ function finishReplay(
   // replies or user input again.
   terminal.write("", () => {
     if (expectedGeneration !== generation || socket !== ws || !terminal) return;
-    terminal.options.disableStdin = props.closed || finalState !== "connected";
-    setConnection(finalState);
-    if (finalState === "connected") {
-      startSocketHeartbeat(ws, expectedGeneration);
-      if (rawKeyboardMode.value && !props.closed) terminal.focus();
-    }
+    window.requestAnimationFrame(() => {
+      if (expectedGeneration !== generation || socket !== ws || !terminal) return;
+      terminal.options.disableStdin = props.closed || finalState !== "connected";
+      setConnection(finalState);
+      replaying = false;
+      if (finalState === "connected") {
+        startSocketHeartbeat(ws, expectedGeneration);
+        if (rawKeyboardMode.value && !props.closed) terminal.focus();
+      }
+    });
   });
 }
 
@@ -543,6 +543,8 @@ function connect() {
     if (props.closed) setConnection("closed");
     return;
   }
+  replaying = true;
+  terminal.options.disableStdin = true;
   closeSocket();
   const currentGeneration = generation;
   setConnection("connecting");
@@ -582,6 +584,7 @@ function connect() {
         // Snapshot bytes follow this frame. Suppress every xterm-generated
         // reply while the historical stream is parsed; otherwise a refresh
         // answers embedded terminal queries and injects garbage into PTY.
+        replaying = true;
         terminal.options.disableStdin = true;
         terminal.reset();
         applyServerGeometry(frame);
@@ -633,92 +636,44 @@ function connect() {
   };
 }
 
-function stopTouchMomentum() {
-  if (touchMomentumFrame !== undefined) {
-    window.cancelAnimationFrame(touchMomentumFrame);
+const SCROLL_PROXY_LINE_PIXELS = 20;
+
+function syncScrollProxy() {
+  const proxy = scrollProxy.value;
+  const spacer = scrollSpacer.value;
+  if (!terminal || !proxy || !spacer) return;
+  const buffer = terminal.buffer.active;
+  const scrollableLines = Math.max(0, buffer.baseY);
+  const height =
+    scrollableLines === 0
+      ? "100%"
+      : `calc(100% + ${scrollableLines * SCROLL_PROXY_LINE_PIXELS}px)`;
+  if (spacer.style.height !== height) spacer.style.height = height;
+  if (proxyScrolling) return;
+  const desiredTop = buffer.viewportY * SCROLL_PROXY_LINE_PIXELS;
+  if (Math.abs(proxy.scrollTop - desiredTop) > 0.5) {
+    proxy.scrollTop = desiredTop;
   }
-  touchMomentumFrame = undefined;
-  touchVelocity = 0;
 }
 
-function scrollTerminalByPixels(deltaY: number): boolean {
-  if (!terminal || !host.value || deltaY === 0) return true;
-  const row = host.value.querySelector<HTMLElement>(".xterm-rows > div");
-  const rowHeight =
-    row?.getBoundingClientRect().height ||
-    Math.max(
-      8,
-      (terminal.options.fontSize ?? 13) *
-        (terminal.options.lineHeight ?? 1.14),
-    );
-  touchScrollRemainder += deltaY;
-  const wholeLines = Math.trunc(touchScrollRemainder / rowHeight);
-  if (wholeLines === 0) return true;
-  touchScrollRemainder -= wholeLines * rowHeight;
-  const before = terminal.buffer.active.viewportY;
-  // A downward swipe moves towards older lines, which is a negative xterm
-  // scroll delta. Xterm clamps at both ends of the scrollback buffer.
-  terminal.scrollLines(-wholeLines);
-  return terminal.buffer.active.viewportY !== before;
-}
-
-function startTouchMomentum(initialVelocity: number) {
-  stopTouchMomentum();
-  let velocity = Math.max(-2.8, Math.min(2.8, initialVelocity));
-  if (Math.abs(velocity) < 0.055) return;
-  let lastAt = performance.now();
-  const step = (now: number) => {
-    const elapsed = Math.min(32, Math.max(1, now - lastAt));
-    lastAt = now;
-    const moved = scrollTerminalByPixels(velocity * elapsed);
-    velocity *= Math.pow(0.93, elapsed / 16.67);
-    if (!moved || Math.abs(velocity) < 0.025 || destroyed) {
-      touchMomentumFrame = undefined;
-      touchVelocity = 0;
-      return;
-    }
-    touchMomentumFrame = window.requestAnimationFrame(step);
-  };
-  touchMomentumFrame = window.requestAnimationFrame(step);
-}
-
-function onTouchStart(event: TouchEvent) {
-  stopTouchMomentum();
-  if (event.touches.length !== 1) {
-    touchStart = null;
-    touchAxis = null;
-    return;
+function onScrollProxy() {
+  const proxy = scrollProxy.value;
+  if (!terminal || !proxy || proxyScrolling) return;
+  const targetLine = Math.round(proxy.scrollTop / SCROLL_PROXY_LINE_PIXELS);
+  const currentLine = terminal.buffer.active.viewportY;
+  const delta = targetLine - currentLine;
+  if (!delta) return;
+  releaseTouchFocus();
+  proxyScrolling = true;
+  try {
+    terminal.scrollLines(delta);
+  } finally {
+    proxyScrolling = false;
   }
-  const point = event.touches[0];
-  touchStart = { x: point.clientX, y: point.clientY };
-  touchLastY = point.clientY;
-  touchLastAt = performance.now();
-  touchScrollRemainder = 0;
-  touchAxis = null;
-  touchDragged = false;
 }
 
-function onTouchMove(event: TouchEvent) {
-  if (!touchStart || event.touches.length !== 1) return;
-  const point = event.touches[0];
-  const dx = point.clientX - touchStart.x;
-  const dy = point.clientY - touchStart.y;
-  if (!touchAxis) {
-    if (Math.hypot(dx, dy) <= 8) return;
-    touchAxis = Math.abs(dy) >= Math.abs(dx) ? "vertical" : "horizontal";
-    touchDragged = true;
-    releaseTouchFocus();
-    if (touchAxis === "horizontal") return;
-  }
-  if (touchAxis !== "vertical") return;
-  const now = performance.now();
-  const stepY = point.clientY - touchLastY;
-  const elapsed = Math.max(1, now - touchLastAt);
-  const instantaneous = stepY / elapsed;
-  touchVelocity = touchVelocity * 0.35 + instantaneous * 0.65;
-  scrollTerminalByPixels(stepY);
-  touchLastY = point.clientY;
-  touchLastAt = now;
+function onScrollProxyClick() {
+  if (rawKeyboardMode.value && !props.closed) terminal?.focus();
 }
 
 function releaseTouchFocus() {
@@ -734,27 +689,8 @@ function releaseTouchFocus() {
   }
 }
 
-function onTouchEnd() {
-  const shouldCoast =
-    touchAxis === "vertical" &&
-    performance.now() - touchLastAt < 90 &&
-    Math.abs(touchVelocity) >= 0.055;
-  if (shouldCoast) startTouchMomentum(touchVelocity);
-  if (touchDragged || !rawKeyboardMode.value) releaseTouchFocus();
-  touchStart = null;
-  touchDragged = false;
-  touchAxis = null;
-}
-
-function onTouchCancel() {
-  stopTouchMomentum();
-  releaseTouchFocus();
-  touchStart = null;
-  touchDragged = false;
-  touchAxis = null;
-}
-
 function onTerminalData(data: string) {
+  if (props.closed || replaying || !connected.value) return;
   // xterm reports terminal focus using CSI I / CSI O when a program enabled
   // mode 1004. Switching between Phone and browser would otherwise inject
   // these control sequences into PowerShell/Codex (looking like garbage and
@@ -775,7 +711,6 @@ function releaseInputOnLeave(clearComposition = false) {
 }
 
 function onWindowBlur() {
-  stopTouchMomentum();
   releaseInputOnLeave(true);
   cancelRecordingForLeave();
 }
@@ -792,7 +727,6 @@ function onDocumentFocusIn(event: FocusEvent) {
 
 function onVisibilityChanged() {
   if (document.visibilityState === "hidden") {
-    stopTouchMomentum();
     terminalHiddenAt = Date.now();
     releaseInputOnLeave(true);
     cancelRecordingForLeave();
@@ -817,8 +751,8 @@ function onRemoteConsoleResume() {
 watch(
   () => props.closed,
   (closed) => {
-    stopTouchMomentum();
     if (closed) {
+      replaying = true;
       setConnection("closed");
       if (terminal) terminal.options.disableStdin = true;
       clearVoiceGesture();
@@ -829,7 +763,6 @@ watch(
     } else if (terminal) {
       // A stopped terminal workspace received a brand-new PowerShell process.
       // Clear the old screen and subscribe to the fresh PTY run.
-      terminal.options.disableStdin = false;
       connect();
     }
   },
@@ -875,6 +808,9 @@ onMounted(() => {
   fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
   terminal.open(host.value);
+  terminal.onScroll(syncScrollProxy);
+  terminal.onResize(syncScrollProxy);
+  terminal.onWriteParsed(syncScrollProxy);
   const helperTextarea = host.value.querySelector<HTMLTextAreaElement>(
     ".xterm-helper-textarea",
   );
@@ -896,10 +832,13 @@ onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChanged);
   window.addEventListener("remote-console-resume", onRemoteConsoleResume);
   document.addEventListener("focusin", onDocumentFocusIn);
-  requestAnimationFrame(() => {
+  initialConnectTimer = window.setTimeout(() => {
+    initialConnectTimer = undefined;
+    if (destroyed) return;
+    syncScrollProxy();
     requestTerminalSize();
     connect();
-  });
+  }, 220);
 });
 
 onBeforeUnmount(() => {
@@ -911,7 +850,7 @@ onBeforeUnmount(() => {
   speechClient = null;
   closeSocket();
   if (fitTimer) window.clearTimeout(fitTimer);
-  stopTouchMomentum();
+  if (initialConnectTimer) window.clearTimeout(initialConnectTimer);
   observer?.disconnect();
   window.removeEventListener("resize", scheduleFit);
   window.visualViewport?.removeEventListener("resize", scheduleFit);
@@ -935,18 +874,25 @@ onBeforeUnmount(() => {
       'voice-input-mode': inputMode === 'voice',
     }"
   >
-    <div
-      ref="host"
-      class="xterm-host"
-      aria-label="交互终端"
-      @touchstart.passive="onTouchStart"
-      @touchmove.passive="onTouchMove"
-      @touchend.passive="onTouchEnd"
-      @touchcancel="onTouchCancel"
-      @pointerdown.capture="onHostPointerDown"
-      @pointerup.capture="onHostPointerDown"
-      @click.capture="onHostPointerDown"
-    ></div>
+    <div class="terminal-viewport">
+      <div
+        ref="host"
+        class="xterm-host"
+        aria-label="交互终端"
+        @pointerdown.capture="onHostPointerDown"
+        @pointerup.capture="onHostPointerDown"
+        @click.capture="onHostPointerDown"
+      ></div>
+      <div
+        ref="scrollProxy"
+        class="xterm-scroll-proxy"
+        aria-hidden="true"
+        @scroll.passive="onScrollProxy"
+        @click="onScrollProxyClick"
+      >
+        <div ref="scrollSpacer" class="xterm-scroll-spacer"></div>
+      </div>
+    </div>
     <div
       v-if="!rawKeyboardMode && !closed"
       class="terminal-web-composer"

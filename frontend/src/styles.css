@@ -2132,13 +2132,20 @@ svg {
   line-height: 1.75;
 }
 
+.terminal-viewport {
+  position: relative;
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
 .xterm-host {
   min-height: 0;
   flex: 1;
   padding: 12px 7px 7px 12px;
   overflow: hidden;
   overscroll-behavior: contain;
-  touch-action: none;
 }
 
 .xterm-host .xterm {
@@ -2148,6 +2155,38 @@ svg {
 .xterm-host .xterm-viewport {
   background-color: #0b1117 !important;
   overscroll-behavior: contain;
+}
+
+.xterm-scroll-proxy {
+  position: absolute;
+  z-index: 20;
+  inset: 0;
+  display: none;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+  scrollbar-width: none;
+}
+
+.xterm-scroll-proxy::-webkit-scrollbar {
+  display: none;
+}
+
+.xterm-scroll-spacer {
+  width: 1px;
+  min-height: 100%;
+  pointer-events: none;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .xterm-scroll-proxy {
+    display: block;
+  }
 }
 
 .terminal-web-composer {

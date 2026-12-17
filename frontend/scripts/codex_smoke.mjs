@@ -53,6 +53,9 @@ try {
   );
   if (created.status !== 201) throw new Error(JSON.stringify(created));
   conversationId = created.body.conversation.id;
+  await page.evaluate((id) => {
+    localStorage.setItem("rc_active_conversation", id);
+  }, conversationId);
   await page.reload({ waitUntil: "networkidle" });
   await page.locator(".terminal-pane .xterm-screen").waitFor({
     state: "visible",
@@ -90,6 +93,32 @@ try {
   await page.screenshot({ path: resolve(artifacts, "06-codex-tui-mobile.png") });
   console.log("PASS  real codex --no-daemon --yolo TUI renders in xterm");
   console.log("PASS  no TERM=dumb warning in the terminal buffer");
+
+  sentFrames.length = 0;
+  await page.reload({ waitUntil: "networkidle" });
+  await page.locator(".connection-pill.connected").waitFor({
+    state: "visible",
+    timeout: 15_000,
+  });
+  await page.waitForFunction(
+    () => /Codex|OpenAI/i.test(document.querySelector(".xterm-rows")?.textContent ?? ""),
+    undefined,
+    { timeout: 15_000 },
+  );
+  await page.waitForTimeout(1_200);
+  const replayInputFrames = sentFrames.filter((payload) => {
+    try {
+      return JSON.parse(payload).type === "input";
+    } catch {
+      return false;
+    }
+  });
+  if (replayInputFrames.length) {
+    throw new Error(
+      `Codex refresh injected input: ${JSON.stringify(replayInputFrames)}`,
+    );
+  }
+  console.log("PASS  refreshing the Codex TUI does not inject cursor replies");
   await page.locator(".action-button.interrupt").click();
   await page.waitForTimeout(400);
   await page.locator(".action-button.interrupt").click();

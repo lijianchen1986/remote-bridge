@@ -80,8 +80,29 @@ createApp(App).mount("#app");
 
 if (import.meta.env.PROD && "serviceWorker" in navigator) {
   window.addEventListener("load", () => {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || refreshing) return;
+      refreshing = true;
+      window.location.reload();
+    });
     void navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
+      .then((registration) => {
+        const activateWaiting = () => {
+          registration.waiting?.postMessage({ type: "SKIP_WAITING" });
+        };
+        registration.addEventListener("updatefound", () => {
+          registration.installing?.addEventListener("statechange", () => {
+            if (registration.installing?.state === "installed") {
+              activateWaiting();
+            }
+          });
+        });
+        activateWaiting();
+        void registration.update();
+      })
       .catch(() => {
         // The console remains fully usable if browser policy disables workers.
       });
