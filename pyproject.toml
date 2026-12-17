@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "remote-console"
+version = "0.1.0"
+description = "A secure, persistent command console for Windows, controlled from a mobile browser."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "argon2-cffi>=23.1,<26",
+    "fastapi>=0.115,<1",
+    "pyte>=0.8.2,<1",
+    "uvicorn>=0.34,<1",
+    "pywinpty>=2.0.15,<4; sys_platform == 'win32'",
+    "websockets>=15,<17",
+]
+
+[project.scripts]
+remote-console = "remote_console.cli:main"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=0.25,<2",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/remote_console"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:DeprecationWarning",
+]
+
