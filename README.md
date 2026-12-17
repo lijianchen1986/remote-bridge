@@ -51,7 +51,7 @@ uv run remote-console set-credentials
 - 离开手机应用或切到浏览器时会清空未提交的输入法组合并释放 xterm 输入焦点；同时过滤 xterm 的终端焦点上报序列 `CSI I` / `CSI O`，不让焦点切换被当成命令字符送入 PowerShell/Codex，避免乱码和提示音。
 - 刷新或重连时，服务端重放的原始历史画面会在 xterm 中解析，但解析期间禁用所有终端自动应答和输入事件；服务端发送 `replay_complete` 且队列清空后才恢复真实输入，避免重放里的终端查询被回答成乱码命令。
 - iOS 主屏幕独立应用从后台恢复时，不信任可能仍显示为 OPEN 的旧 WebSocket：离开超过短暂阈值后强制创建新连接并重新订阅；实时连接带应用层心跳，45 秒没有收到任何响应会自动替换僵死连接。
-- 语音输入参考 Canopy Studio 接入豆包流式语音识别模型 2.0：浏览器采集麦克风并降采样为 16kHz 单声道 PCM，经认证后的本机 WSS 转发给字节；API Key 只保存在电脑端，不进入浏览器。
+- 语音输入接入豆包流式语音识别模型 2.0：浏览器采集麦克风并降采样为 16kHz 单声道 PCM，经认证后的本机 WSS 转发给字节；API Key 只保存在电脑端，不进入浏览器。
 - 微信式按住说话：按住录音、左滑取消、右滑转文字、中间松手识别后直接提交；转文字结果追加到网页输入框并聚焦编辑。离开应用、锁屏或取消录音时不会发送。
 - 交互终端环境中强制设置 `TERM=xterm-256color`、`COLORTERM=truecolor` 并移除继承的 `NO_COLOR`，不受启动服务时父进程 `TERM=dumb` 影响。
 - 后端为每个活动终端保留有上限的原始输出快照；浏览器锁屏或 WSS 断线后可以重建当前终端画面。
@@ -95,12 +95,10 @@ uv run remote-console set-credentials
 - 已有草稿不会被覆盖；中文直接连接，英文单词之间自动补空格。终端断开时识别结果会回填输入框而不是丢失。
 - 录音最长 60 秒；无音、超时、权限拒绝和连接中断都有明确提示，不保存音频文件或日志。
 
-本机复用了 Canopy Studio 已配置的豆包 API Key，并保存到 `data/console.sqlite3` 的 `app_settings` 表中；可通过本机命令替换：
+豆包 API Key 保存在本机 `data/console.sqlite3` 的 `app_settings` 表中，可通过本机命令设置或替换：
 
 ```powershell
 uv run remote-console set-speech-key
-# 或从 Canopy Studio 的本机配置导入
-uv run remote-console set-speech-key --from-env-file "$env:LOCALAPPDATA\Canopy Studio\config\canopy-studio.env"
 ```
 
 默认地址为 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream`，资源为 `volc.seedasr.sauc.duration`，可在启动环境中用 `RC_DOUBAO_ASR_WS_URL`、`RC_DOUBAO_RESOURCE_ID` 和 `RC_SPEECH_MAX_SECONDS` 调整。

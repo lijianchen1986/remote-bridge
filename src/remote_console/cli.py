@@ -165,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
     speech.add_argument("--api-key", default=None)
     speech.add_argument("--from-env-file", default=None)
     speech.add_argument(
-        "--variable", default="CANOPY_STUDIO_DOUBAO_API_KEY"
+        "--variable", default="RC_DOUBAO_API_KEY"
     )
     speech.add_argument("--data-dir", default="data")
     speech.set_defaults(func=_set_speech_key)
